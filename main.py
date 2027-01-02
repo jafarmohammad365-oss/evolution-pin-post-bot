@@ -1,25 +1,25 @@
+
 import os
 import logging
-from datetime import datetime, timedelta, timezone
+from datetime import timedelta
 
-from telegram import (
-    Update, InlineKeyboardButton, InlineKeyboardMarkup
-)
+from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
 from telegram.ext import (
-    Application, CommandHandler, CallbackQueryHandler,
-    MessageHandler, ContextTypes, filters
+    Application,
+    CommandHandler,
+    CallbackQueryHandler,
+    MessageHandler,
+    ContextTypes,
+    filters
 )
 
-# ==================================
 # EVOLUTION PIN POST BOT
-# ==================================
 
-BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN")
-ADMIN_ID = int(os.getenv("ADMIN_ID", "YOUR_ADMIN_ID"))
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 CHANNEL = "@cryptoevolution"
 
 SOL_WALLET = "5pT6zB3LcVZ9AkKLaWqKDpyiS9rFwGLcRiESuFe2Jo8Q"
-
 BNB_WALLET = "0xc6A81767ae94D66b0ddA9EFB5815009E26D05105"
 
 PACKAGES = {
@@ -34,6 +34,7 @@ user_data = {}
 order_counter = 1000
 
 logging.basicConfig(level=logging.INFO)
+logger = logging.getLogger(__name__)
 
 
 def package_keyboard():
@@ -60,7 +61,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         [InlineKeyboardButton("📞 Contact Admin", url="https://t.me/cryptoevolution")]
     ]
 
-    await update.message.reply_text(
+    await update.effective_message.reply_text(
         "Welcome to Evolution Pin Post Bot!\n\n"
         "Advertise your business on our Telegram channel.\n"
         "Choose an option below:",
@@ -69,15 +70,13 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def prices(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = (
+    await update.effective_message.reply_text(
         "📢 ADVERTISEMENT PACKAGES\n\n"
-        "6 Days  = $40\n"
+        "6 Days = $40\n"
         "10 Days = $60\n"
         "12 Days = $80\n"
-        "Lifetime = $150\n\n"
-        "Choose your package using Buy Advertisement."
+        "Lifetime = $150"
     )
-    await update.effective_message.reply_text(text)
 
 
 async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -85,6 +84,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     q = update.callback_query
     await q.answer()
+
     uid = q.from_user.id
     data = q.data
 
@@ -96,7 +96,10 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
 
     elif data == "prices":
-        await prices(update, context)
+        await q.message.reply_text(
+            "6 Days = $40\n10 Days = $60\n"
+            "12 Days = $80\nLifetime = $150"
+        )
 
     elif data == "myorders":
         found = [
@@ -110,6 +113,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data.startswith("pkg_"):
         key = data[4:]
+
         if key not in PACKAGES:
             return
 
@@ -118,26 +122,32 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         user_data[uid]["step"] = "advertisement"
 
         await q.message.reply_text(
-            "Send your advertisement text now.\n\n"
-            "Please include your business name, description and link."
+            "Send your advertisement text now.\n"
+            "Include your business name, description and link."
         )
 
     elif data.startswith("net_"):
+        if uid not in user_data or "package" not in user_data[uid]:
+            await q.message.reply_text("Please start again using /start.")
+            return
+
         network = data[4:]
-        user_data[uid]["network"] = network
 
         if network == "bnb":
             wallet = BNB_WALLET
             network_name = "BNB Smart Chain (BEP20)"
-            token_note = "Binance-Peg BSC-USD. Confirm the exact token before paying."
-        else:
+            token_note = "Binance-Peg BSC-USD"
+        elif network == "sol":
             wallet = SOL_WALLET
             network_name = "Solana (SPL)"
-            token_note = "Native USDT SPL token."
+            token_note = "USDT SPL"
+        else:
+            return
 
         key = user_data[uid]["package"]
         price = PACKAGES[key]["price"]
 
+        user_data[uid]["network"] = network
         user_data[uid]["step"] = "hash"
 
         await q.message.reply_text(
@@ -146,13 +156,13 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"Amount: ${price} USD\n"
             f"Token: {token_note}\n\n"
             f"Wallet Address:\n{wallet}\n\n"
-            "Send the payment and then send your transaction hash here.\n\n"
-            "⚠️ Check the network and token carefully."
+            "After payment, send your transaction hash here.\n"
+            "Check the network and token carefully."
         )
 
     elif data.startswith("approve_") or data.startswith("reject_"):
         if uid != ADMIN_ID:
-            await q.answer("Admin only!", show_alert=True)
+            await q.message.reply_text("Admin only!")
             return
 
         action, oid = data.split("_", 1)
@@ -166,10 +176,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             try:
                 sent = await context.bot.send_message(
                     chat_id=CHANNEL,
-                    text=(
-                        "📢 ADVERTISEMENT\n\n"
-                        + order["ad"]
-                    )
+                    text="📢 ADVERTISEMENT\n\n" + order["ad"]
                 )
 
                 await context.bot.pin_chat_message(
@@ -183,6 +190,9 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 days = PACKAGES[order["package"]]["days"]
 
                 if days > 0:
+                    if context.job_queue is None:
+                        raise RuntimeError("Job queue is unavailable.")
+
                     context.job_queue.run_once(
                         unpin_post,
                         when=timedelta(days=days),
@@ -203,22 +213,20 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 )
 
             except Exception:
-                logging.exception("Publishing failed")
+                logger.exception("Publishing failed")
                 await q.message.reply_text(
                     "Publishing failed. Check bot admin permissions."
                 )
 
-        else:
+        elif action == "reject":
             order["status"] = "rejected"
 
             await context.bot.send_message(
-                order["user"],
-                "❌ Your advertisement was rejected. Contact admin."
+                chat_id=order["user"],
+                text="❌ Your advertisement was rejected. Contact admin."
             )
 
-            await q.message.reply_text(
-                f"Order #{oid} rejected."
-            )
+            await q.message.reply_text(f"Order #{oid} rejected.")
 
 
 async def unpin_post(context: ContextTypes.DEFAULT_TYPE):
@@ -231,10 +239,12 @@ async def unpin_post(context: ContextTypes.DEFAULT_TYPE):
             chat_id=CHANNEL,
             message_id=message_id
         )
-        orders[oid]["status"] = "expired"
+
+        if oid in orders:
+            orders[oid]["status"] = "expired"
 
     except Exception:
-        logging.exception("Automatic unpin failed")
+        logger.exception("Automatic unpin failed")
 
 
 async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -245,7 +255,7 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     state = user_data.get(uid, {})
 
     if state.get("step") == "advertisement":
-        state["ad"] = msg.text
+        state["ad"] = msg.text.strip()
         state["step"] = "network"
 
         await msg.reply_text(
@@ -277,9 +287,7 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         user_data.pop(uid, None)
 
-        network_name = (
-            "BNB BEP20" if network == "bnb" else "Solana SPL"
-        )
+        network_name = "BNB BEP20" if network == "bnb" else "Solana SPL"
 
         keyboard = InlineKeyboardMarkup([
             [
@@ -305,7 +313,7 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"Network: {network_name}\n\n"
                 f"Advertisement:\n{orders[oid]['ad']}\n\n"
                 f"Transaction Hash:\n{tx_hash}\n\n"
-                "⚠️ Verify payment on the correct blockchain explorer before approving."
+                "Verify payment on the correct blockchain explorer before approving."
             ),
             reply_markup=keyboard
         )
@@ -321,6 +329,7 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def admin_stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if update.effective_user.id != ADMIN_ID:
+        await update.message.reply_text("Admin only!")
         return
 
     total = len(orders)
@@ -341,8 +350,11 @@ async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 def main():
-    if BOT_TOKEN == "YOUR_BOT_TOKEN":
-        raise ValueError("Set BOT_TOKEN securely first.")
+    if not BOT_TOKEN:
+        raise ValueError("BOT_TOKEN is missing.")
+
+    if ADMIN_ID <= 0:
+        raise ValueError("ADMIN_ID is missing or invalid.")
 
     app = Application.builder().token(BOT_TOKEN).build()
 
@@ -350,14 +362,12 @@ def main():
     app.add_handler(CommandHandler("prices", prices))
     app.add_handler(CommandHandler("stats", admin_stats))
     app.add_handler(CommandHandler("cancel", cancel))
-
     app.add_handler(CallbackQueryHandler(buttons))
-
     app.add_handler(
         MessageHandler(filters.TEXT & ~filters.COMMAND, receive_text)
     )
 
-    print("Evolution Pin Post Bot started!")
+    logger.info("Evolution Pin Post Bot started!")
     app.run_polling()
 
 
