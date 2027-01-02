@@ -17,7 +17,7 @@ from telegram.ext import (
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
-CHANNEL = "@Crypto_Evolution_Calls"
+CHANNEL = "@cryptoevolution"
 
 SOL_WALLET = "5pT6zB3LcVZ9AkKLaWqKDpyiS9rFwGLcRiESuFe2Jo8Q"
 BNB_WALLET = "0xc6A81767ae94D66b0ddA9EFB5815009E26D05105"
