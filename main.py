@@ -1,7 +1,11 @@
 
 import os
+import re
+import json
+import asyncio
 import logging
 import sqlite3
+import urllib.request
 from datetime import timedelta
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
@@ -11,7 +15,7 @@ from telegram.ext import (
 )
 
 # ==========================================
-# BOT SETTINGS
+# YOUR ORIGINAL BOT SETTINGS
 # ==========================================
 
 BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
@@ -66,9 +70,21 @@ def init_db():
                 ad TEXT DEFAULT '',
                 status TEXT NOT NULL,
                 post_id INTEGER DEFAULT 0,
-                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                image_url TEXT DEFAULT ''
             )
         """)
+
+        # Upgrade existing database safely
+        columns = [
+            row[1] for row in
+            con.execute("PRAGMA table_info(orders)").fetchall()
+        ]
+
+        if "image_url" not in columns:
+            con.execute(
+                "ALTER TABLE orders ADD COLUMN image_url TEXT DEFAULT ''"
+            )
 
 
 def create_order(user, channel, package, network, tx_hash):
@@ -92,13 +108,14 @@ def get_order(oid):
 
     keys = [
         "id", "user", "channel", "package", "network",
-        "tx_hash", "ad", "status", "post_id", "created_at"
+        "tx_hash", "ad", "status", "post_id",
+        "created_at", "image_url"
     ]
     return dict(zip(keys, row))
 
 
 def update_order(oid, field, value):
-    allowed = {"status", "ad", "post_id"}
+    allowed = {"status", "ad", "post_id", "image_url"}
     if field not in allowed:
         return
 
@@ -122,13 +139,6 @@ def user_orders(uid):
 # KEYBOARDS
 # ==========================================
 
-def back_keyboard(destination="home"):
-    return InlineKeyboardMarkup([
-        [InlineKeyboardButton("⬅️ Back", callback_data=f"back_{destination}")],
-        [InlineKeyboardButton("🏠 Main Menu", callback_data="home")]
-    ])
-
-
 def main_keyboard():
     return InlineKeyboardMarkup([
         [InlineKeyboardButton("📢 Select Channel", callback_data="channels")],
@@ -148,7 +158,9 @@ def channel_keyboard():
                 callback_data=f"channel_{i}"
             )
         ])
-    rows.append([InlineKeyboardButton("⬅️ Back", callback_data="home")])
+    rows.append([
+        InlineKeyboardButton("⬅️ Back", callback_data="home")
+    ])
     return InlineKeyboardMarkup(rows)
 
 
@@ -172,8 +184,54 @@ def network_keyboard():
     ])
 
 
+def ad_method_keyboard(oid):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            "✍️ I Will Create My Own Post",
+            callback_data=f"manual_{oid}"
+        )],
+        [InlineKeyboardButton(
+            "🤖 Create Post for Me (CA Address)",
+            callback_data=f"ca_{oid}"
+        )],
+        [InlineKeyboardButton("🏠 Main Menu", callback_data="home")]
+    ])
+
+
+def draft_keyboard(oid):
+    return InlineKeyboardMarkup([
+        [InlineKeyboardButton(
+            "✅ Submit for Approval",
+            callback_data=f"draftsubmit_{oid}"
+        )],
+        [InlineKeyboardButton(
+            "✏️ Edit Post",
+            callback_data=f"draftedit_{oid}"
+        )],
+        [InlineKeyboardButton(
+            "❌ Cancel Draft",
+            callback_data=f"draftcancel_{oid}"
+        )]
+    ])
+
+
+def admin_ad_keyboard(oid):
+    return InlineKeyboardMarkup([
+        [
+            InlineKeyboardButton(
+                "✅ Owner Approve & Publish",
+                callback_data=f"adapprove_{oid}"
+            ),
+            InlineKeyboardButton(
+                "❌ Reject",
+                callback_data=f"adreject_{oid}"
+            )
+        ]
+    ])
+
+
 # ==========================================
-# SINGLE MESSAGE SCREEN SYSTEM
+# SCREEN SYSTEM
 # ==========================================
 
 async def edit_screen(query, context, text, keyboard):
@@ -200,77 +258,203 @@ async def user_screen(context, uid, text, keyboard=None):
             )
             return
         except Exception:
-            logger.warning("Could not edit customer menu message")
+            logger.warning("Could not edit menu message")
 
     sent = await context.bot.send_message(
         chat_id=uid,
         text=text,
         reply_markup=keyboard
     )
+
     context.user_data["menu_chat_id"] = sent.chat_id
     context.user_data["menu_message_id"] = sent.message_id
 
 
-# ==========================================
-# CHANNEL INFORMATION
-# ==========================================
-
 async def subscriber_count(context, channel):
     try:
-        count = await context.bot.get_chat_member_count(
+        return str(await context.bot.get_chat_member_count(
             channel["username"]
-        )
-        return str(count)
+        ))
     except Exception:
-        logger.exception("Subscriber count error")
         return "Unavailable"
 
 
 # ==========================================
-# START
+# DEXSCREENER CA LOOKUP
 # ==========================================
 
-async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    channel = CHANNELS[0]
-    count = await subscriber_count(context, channel)
+def fetch_token_details_sync(ca):
+    """
+    Search DexScreener and require an exact contract match.
+    """
 
-    text = (
-        "🚀 WELCOME TO CRYPTO EVOLUTION VIP BOT\n\n"
-        f"📢 Channel: {channel['name']}\n"
-        f"👥 Subscribers: {count}\n\n"
-        "Choose an option below:"
+    url = (
+        "https://api.dexscreener.com/latest/dex/search"
+        "?q=" + urllib.parse.quote(ca)
     )
 
-    sent = await update.effective_message.reply_text(
-        text,
-        reply_markup=main_keyboard()
+    request = urllib.request.Request(
+        url,
+        headers={"User-Agent": "Mozilla/5.0"}
     )
 
-    context.user_data["menu_chat_id"] = sent.chat_id
-    context.user_data["menu_message_id"] = sent.message_id
-    context.user_data.pop("flow", None)
+    with urllib.request.urlopen(request, timeout=20) as response:
+        data = json.loads(response.read().decode("utf-8"))
+
+    pairs = data.get("pairs") or []
+
+    matches = []
+
+    for pair in pairs:
+        base = pair.get("baseToken") or {}
+        quote = pair.get("quoteToken") or {}
+
+        base_address = (base.get("address") or "").lower()
+        quote_address = (quote.get("address") or "").lower()
+
+        if ca.lower() == base_address:
+            token = base
+        elif ca.lower() == quote_address:
+            token = quote
+        else:
+            continue
+
+        liquidity = pair.get("liquidity") or {}
+        liquidity_usd = float(liquidity.get("usd") or 0)
+
+        matches.append((liquidity_usd, pair, token))
+
+    if not matches:
+        return None
+
+    matches.sort(key=lambda x: x[0], reverse=True)
+
+    liquidity_usd, pair, token = matches[0]
+
+    txns = pair.get("txns") or {}
+    h24 = txns.get("h24") or {}
+
+    volume = pair.get("volume") or {}
+    price_change = pair.get("priceChange") or {}
+
+    info = pair.get("info") or {}
+    websites = info.get("websites") or []
+    socials = info.get("socials") or []
+
+    website = ""
+    telegram = ""
+    twitter = ""
+
+    for item in websites:
+        if item.get("url"):
+            website = item["url"]
+            break
+
+    for item in socials:
+        kind = (item.get("type") or "").lower()
+        link = item.get("url") or ""
+
+        if "telegram" in kind:
+            telegram = link
+        elif kind in ("twitter", "x"):
+            twitter = link
+
+    return {
+        "name": token.get("name") or "Unknown",
+        "symbol": token.get("symbol") or "Unknown",
+        "address": token.get("address") or ca,
+        "chain": pair.get("chainId") or "Unknown",
+        "dex": pair.get("dexId") or "Unknown",
+        "price": pair.get("priceUsd") or "N/A",
+        "market_cap": pair.get("marketCap") or pair.get("fdv") or "N/A",
+        "fdv": pair.get("fdv") or "N/A",
+        "liquidity": liquidity_usd,
+        "volume": volume.get("h24") or 0,
+        "change": price_change.get("h24") or 0,
+        "buys": h24.get("buys") or 0,
+        "sells": h24.get("sells") or 0,
+        "pair_url": pair.get("url") or "",
+        "website": website,
+        "telegram": telegram,
+        "twitter": twitter,
+        "image": (info.get("imageUrl") or "")
+    }
+
+
+async def fetch_token_details(ca):
+    return await asyncio.to_thread(fetch_token_details_sync, ca)
+
+
+def money(value):
+    try:
+        return "${:,.2f}".format(float(value))
+    except (ValueError, TypeError):
+        return str(value)
+
+
+def make_token_post(info):
+    links = []
+
+    if info["website"]:
+        links.append("🌐 Website: " + info["website"])
+
+    if info["telegram"]:
+        links.append("💬 Telegram: " + info["telegram"])
+
+    if info["twitter"]:
+        links.append("🐦 X/Twitter: " + info["twitter"])
+
+    if info["pair_url"]:
+        links.append("📊 Chart: " + info["pair_url"])
+
+    links_text = "\n".join(links) if links else "No social links found."
+
+    return (
+        "🚀 " + info["name"] + " ($" + info["symbol"] + ")\n\n"
+        "🔥 TOKEN INFORMATION\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        "⛓ Chain: " + str(info["chain"]) + "\n"
+        "🏦 DEX: " + str(info["dex"]) + "\n"
+        "💵 Price: " + money(info["price"]) + "\n"
+        "📈 Market Cap: " + money(info["market_cap"]) + "\n"
+        "💎 FDV: " + money(info["fdv"]) + "\n"
+        "💧 Liquidity: " + money(info["liquidity"]) + "\n"
+        "📊 24h Volume: " + money(info["volume"]) + "\n"
+        "📉 24h Change: " + str(info["change"]) + "%\n"
+        "🟢 24h Buys: " + str(info["buys"]) + "\n"
+        "🔴 24h Sells: " + str(info["sells"]) + "\n\n"
+        "🔗 OFFICIAL LINKS\n"
+        "━━━━━━━━━━━━━━━━━━\n"
+        + links_text + "\n\n"
+        "📜 Contract Address:\n"
+        + info["address"] + "\n\n"
+        "⚠️ DYOR. Crypto assets involve risk. "
+        "This post is promotional information, not financial advice."
+    )
 
 
 # ==========================================
-# GUIDE
+# CUSTOMER GUIDE
 # ==========================================
 
 GUIDE = """
-📖 CUSTOMER GUIDE
+📖 CRYPTO EVOLUTION VIP GUIDE
 
-Welcome to Crypto Evolution VIP Advertisement!
+1. Select your channel.
+2. Choose a VIP package.
+3. Select payment network.
+4. Pay the exact USDT amount.
+5. Send your Transaction Hash.
+6. Admin manually verifies payment.
+7. After payment approval, choose:
 
-HOW TO ORDER:
+✍️ Create your own advertisement
+OR
+🤖 Send your Token CA Address.
 
-1. Select an available channel.
-2. Choose your VIP package.
-3. Select your payment network.
-4. Pay the exact amount to the displayed wallet.
-5. Send your Transaction Hash to the bot.
-6. Admin manually checks and approves payment.
-7. After payment approval, send your advertisement.
-8. Admin reviews your advertisement.
-9. After approval, bot publishes and pins your post.
+8. Review your advertisement preview.
+9. Submit it for owner approval.
+10. After owner approval, the bot publishes and pins it.
 
 VIP PACKAGES:
 
@@ -279,46 +463,50 @@ VIP PACKAGES:
 12 Days = $80
 Lifetime = $150
 
-PAYMENT METHODS:
+PAYMENT NETWORKS:
 
-• USDT on BNB Smart Chain (BEP20)
-• USDT on Solana (SPL)
+• USDT BNB Smart Chain (BEP20)
+• USDT Solana (SPL)
 
 IMPORTANT:
 
-Use the correct network and USDT token.
-Admin checks the transaction manually.
-Sending a transaction hash does not mean payment
-has been approved.
-
-ADVERTISEMENT RULES:
-
-• Clear advertisement text.
-• Include business name.
-• Include website or Telegram link.
-• No illegal or fraudulent advertisements.
-• Admin approval is required.
-
-For help, contact Support.
+Payment is manually checked.
+A transaction hash is not payment approval.
+Posts require owner approval before publication.
 """
 
 
 # ==========================================
-# COMMANDS
+# START AND COMMANDS
 # ==========================================
 
-async def prices(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    channel = CHANNELS[0]
+    count = await subscriber_count(context, channel)
+
     sent = await update.effective_message.reply_text(
+        "🚀 WELCOME TO CRYPTO EVOLUTION VIP BOT\n\n"
+        f"📢 Channel: {channel['name']}\n"
+        f"👥 Subscribers: {count}\n\n"
+        "Choose an option:",
+        reply_markup=main_keyboard()
+    )
+
+    context.user_data["menu_chat_id"] = sent.chat_id
+    context.user_data["menu_message_id"] = sent.message_id
+    context.user_data.pop("flow", None)
+
+
+async def prices(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.effective_message.reply_text(
         "👑 VIP ADVERTISEMENT PACKAGES\n\n"
         "6 Days = $40\n"
         "10 Days = $60\n"
         "12 Days = $80\n"
         "Lifetime = $150\n\n"
-        "Select a channel to place your order.",
+        "Select a channel to order.",
         reply_markup=main_keyboard()
     )
-    context.user_data["menu_chat_id"] = sent.chat_id
-    context.user_data["menu_message_id"] = sent.message_id
 
 
 async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -332,14 +520,14 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
         ).fetchall()
 
     counts = dict(rows)
-    total = sum(counts.values())
 
     await update.effective_message.reply_text(
         "📊 ADMIN STATISTICS\n\n"
-        f"Total orders: {total}\n"
+        f"Total orders: {sum(counts.values())}\n"
         f"Pending payment: {counts.get('pending_payment', 0)}\n"
-        f"Awaiting advertisement: {counts.get('awaiting_ad', 0)}\n"
-        f"Pending advertisement: {counts.get('pending_ad', 0)}\n"
+        f"Awaiting ad: {counts.get('awaiting_ad', 0)}\n"
+        f"Draft: {counts.get('draft_ad', 0)}\n"
+        f"Pending owner approval: {counts.get('pending_ad', 0)}\n"
         f"Published: {counts.get('published', 0)}\n"
         f"Rejected: {counts.get('rejected', 0)}"
     )
@@ -347,12 +535,110 @@ async def stats(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 async def cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
     context.user_data.pop("flow", None)
+
     await user_screen(
         context,
         update.effective_user.id,
         "❌ Current process cancelled.\n\nChoose an option:",
         main_keyboard()
     )
+
+
+# ==========================================
+# SEND DRAFT TO OWNER
+# ==========================================
+
+async def send_to_owner(context, order):
+    oid = order["id"]
+
+    text = (
+        "📢 NEW ADVERTISEMENT - OWNER REVIEW\n\n"
+        f"Order: #{oid}\n"
+        f"Customer ID: {order['user']}\n"
+        f"Channel: {order['channel']}\n"
+        f"Package: {order['package']}\n\n"
+        "ADVERTISEMENT:\n\n"
+        + (order["ad"] or "")
+    )
+
+    if len(text) > 4000:
+        text = text[:3900] + "\n\n[Text shortened for review]"
+
+    await context.bot.send_message(
+        chat_id=ADMIN_ID,
+        text=text,
+        reply_markup=admin_ad_keyboard(oid)
+    )
+
+
+# ==========================================
+# PUBLISH APPROVED POST
+# ==========================================
+
+async def publish_order(context, order):
+    channel = order["channel"]
+    ad = order["ad"]
+    image = order.get("image_url") or ""
+
+    # Send image when available, then send full text.
+    if image:
+        try:
+            await context.bot.send_photo(
+                chat_id=channel,
+                photo=image
+            )
+        except Exception:
+            logger.exception("Image sending failed; sending text only")
+
+    sent = await context.bot.send_message(
+        chat_id=channel,
+        text="📢 ADVERTISEMENT\n\n" + ad
+    )
+
+    await context.bot.pin_chat_message(
+        chat_id=channel,
+        message_id=sent.message_id
+    )
+
+    update_order(order["id"], "status", "published")
+    update_order(order["id"], "post_id", sent.message_id)
+
+    days = PACKAGES.get(order["package"], {}).get("days", 0)
+
+    if days > 0 and context.job_queue:
+        context.job_queue.run_once(
+            unpin_post,
+            when=timedelta(days=days),
+            data={
+                "channel": channel,
+                "message_id": sent.message_id,
+                "order_id": order["id"]
+            },
+            name=f"unpin_{order['id']}"
+        )
+
+    await context.bot.send_message(
+        chat_id=order["user"],
+        text=(
+            f"🎉 ORDER #{order['id']} PUBLISHED!\n\n"
+            "Your advertisement has been posted and pinned."
+        )
+    )
+
+
+async def unpin_post(context: ContextTypes.DEFAULT_TYPE):
+    job = context.job
+
+    try:
+        await context.bot.unpin_chat_message(
+            chat_id=job.data["channel"],
+            message_id=job.data["message_id"]
+        )
+
+        update_order(job.data["order_id"], "status", "expired")
+
+    except Exception:
+        logger.exception("Automatic unpin failed")
 
 
 # ==========================================
@@ -368,10 +654,9 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     # HOME
     if data == "home":
+        context.user_data.pop("flow", None)
         channel = CHANNELS[0]
         count = await subscriber_count(context, channel)
-
-        context.user_data.pop("flow", None)
 
         await edit_screen(
             query, context,
@@ -421,9 +706,9 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         await edit_screen(
             query, context,
-            f"✅ Selected Channel: {channel['name']}\n"
+            f"✅ Selected: {channel['name']}\n"
             f"👥 Subscribers: {count}\n\n"
-            "Now select your VIP package:",
+            "Select your VIP package:",
             package_keyboard()
         )
         return
@@ -432,12 +717,11 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if data == "prices":
         await edit_screen(
             query, context,
-            "👑 VIP ADVERTISEMENT PACKAGES\n\n"
+            "👑 VIP PACKAGES\n\n"
             "6 Days = $40\n"
             "10 Days = $60\n"
             "12 Days = $80\n"
-            "Lifetime = $150\n\n"
-            "Select a channel to continue.",
+            "Lifetime = $150",
             InlineKeyboardMarkup([
                 [InlineKeyboardButton("📢 Select Channel", callback_data="channels")],
                 [InlineKeyboardButton("⬅️ Back", callback_data="home")]
@@ -452,13 +736,9 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if found:
             lines = []
             for oid, package, status in found:
-                duration = (
-                    "Lifetime" if package == "life"
-                    else f"{package} Days"
-                )
-                lines.append(
-                    f"Order #{oid} | {duration} | {status}"
-                )
+                duration = "Lifetime" if package == "life" else f"{package} Days"
+                lines.append(f"Order #{oid} | {duration} | {status}")
+
             text = "📋 YOUR ORDERS\n\n" + "\n".join(lines)
         else:
             text = "You have no orders yet."
@@ -472,23 +752,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # BACK BUTTONS
-    if data == "back_home":
-        await query.edit_message_text(
-            "Choose an option:",
-            reply_markup=main_keyboard()
-        )
-        return
-
-    if data == "back_channels":
-        await edit_screen(
-            query, context,
-            "📢 SELECT AN AVAILABLE CHANNEL:",
-            channel_keyboard()
-        )
-        return
-
-    # PACKAGE SELECT
+    # PACKAGE
     if data.startswith("pkg_"):
         key = data[4:]
         flow = context.user_data.get("flow", {})
@@ -505,14 +769,14 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         await edit_screen(
             query, context,
-            f"👑 Package selected: {key}\n"
+            f"👑 Package: {key}\n"
             f"💰 Price: ${PACKAGES[key]['price']}\n\n"
-            "Choose your payment network:",
+            "Choose payment network:",
             network_keyboard()
         )
         return
 
-    # NETWORK SELECT
+    # NETWORK
     if data.startswith("net_"):
         flow = context.user_data.get("flow", {})
         network = data[4:]
@@ -550,7 +814,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"Wallet Address:\n{wallet}\n\n"
             "After payment, send your Transaction Hash here.\n\n"
             "⚠️ Use the correct network and token.\n"
-            "Admin will manually verify your payment.",
+            "Admin will manually verify payment.",
             InlineKeyboardMarkup([
                 [InlineKeyboardButton("⬅️ Back", callback_data=f"pkg_{flow['package']}")],
                 [InlineKeyboardButton("🏠 Main Menu", callback_data="home")]
@@ -558,7 +822,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         )
         return
 
-    # ADMIN PAYMENT APPROVAL / REJECTION
+    # PAYMENT APPROVAL / REJECTION
     if data.startswith("payapprove_") or data.startswith("payreject_"):
         if uid != ADMIN_ID:
             await query.answer("Admin only!", show_alert=True)
@@ -568,9 +832,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
         order = get_order(oid)
 
         if not order or order["status"] != "pending_payment":
-            await query.edit_message_text(
-                "Order not found or already processed."
-            )
+            await query.edit_message_text("Order not found or already processed.")
             return
 
         if action == "payapprove":
@@ -578,31 +840,22 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             await context.bot.send_message(
                 chat_id=order["user"],
-                text="✅ PAYMENT APPROVED!\n\n"
-                     f"Your payment for Order #{oid} has been approved.\n\n"
-                     "Now send your advertisement text to the bot."
+                text=(
+                    f"✅ PAYMENT APPROVED - ORDER #{oid}\n\n"
+                    "Now choose how you want to create your advertisement:"
+                ),
+                reply_markup=ad_method_keyboard(oid)
             )
-
-            # Start ad submission in customer's existing menu
-            user_data = context.application.user_data.get(order["user"])
-            if user_data is not None:
-                user_data["flow"] = {
-                    "step": "ad",
-                    "order_id": oid
-                }
 
             await query.edit_message_text(
-                f"✅ PAYMENT APPROVED\n\nOrder #{oid}\n"
-                "Customer has been asked to submit advertisement."
+                f"✅ Payment approved for Order #{oid}."
             )
-
         else:
             update_order(oid, "status", "rejected")
 
             await context.bot.send_message(
                 chat_id=order["user"],
-                text=f"❌ Payment for Order #{oid} was rejected.\n"
-                     "Please contact support."
+                text=f"❌ Payment for Order #{oid} was rejected. Contact support."
             )
 
             await query.edit_message_text(
@@ -610,10 +863,130 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         return
 
-    # ADMIN ADVERTISEMENT APPROVAL / REJECTION
+    # CUSTOMER CHOOSES OWN POST
+    if data.startswith("manual_"):
+        oid = data.split("_", 1)[1]
+        order = get_order(oid)
+
+        if not order or order["user"] != uid or order["status"] != "awaiting_ad":
+            await query.answer("This order is not available.", show_alert=True)
+            return
+
+        context.user_data["flow"] = {
+            "step": "manual_ad",
+            "order_id": oid
+        }
+
+        await edit_screen(
+            query, context,
+            "✍️ CREATE YOUR OWN POST\n\n"
+            "Send your advertisement text now.\n"
+            "You will receive a preview before submitting it for approval.",
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton("❌ Cancel", callback_data="home")]
+            ])
+        )
+        return
+
+    # CUSTOMER CHOOSES CA POST
+    if data.startswith("ca_"):
+        oid = data.split("_", 1)[1]
+        order = get_order(oid)
+
+        if not order or order["user"] != uid or order["status"] != "awaiting_ad":
+            await query.answer("This order is not available.", show_alert=True)
+            return
+
+        context.user_data["flow"] = {
+            "step": "ca",
+            "order_id": oid
+        }
+
+        await edit_screen(
+            query, context,
+            "🤖 AUTOMATIC TOKEN POST\n\n"
+            "Send your Token Contract Address (CA).\n\n"
+            "The bot will search DexScreener for matching token information and prepare an advertisement.\n\n"
+            "⚠️ Only exact contract-address matches are accepted.",
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton("⬅️ Back", callback_data=f"manual_{oid}")],
+                [InlineKeyboardButton("🏠 Main Menu", callback_data="home")]
+            ])
+        )
+        return
+
+    # CUSTOMER SUBMITS DRAFT FOR OWNER APPROVAL
+    if data.startswith("draftsubmit_"):
+        oid = data.split("_", 1)[1]
+        order = get_order(oid)
+
+        if (
+            not order or order["user"] != uid
+            or order["status"] != "draft_ad"
+            or not order["ad"]
+        ):
+            await query.answer("Draft not available.", show_alert=True)
+            return
+
+        update_order(oid, "status", "pending_ad")
+        order = get_order(oid)
+
+        await send_to_owner(context, order)
+
+        await query.edit_message_text(
+            f"✅ Your advertisement for Order #{oid} has been sent to the owner for approval.\n\n"
+            "It will be published only after approval."
+        )
+        return
+
+    # EDIT DRAFT
+    if data.startswith("draftedit_"):
+        oid = data.split("_", 1)[1]
+        order = get_order(oid)
+
+        if not order or order["user"] != uid or order["status"] != "draft_ad":
+            await query.answer("Draft not available.", show_alert=True)
+            return
+
+        context.user_data["flow"] = {
+            "step": "edit_ad",
+            "order_id": oid
+        }
+
+        await edit_screen(
+            query, context,
+            "✏️ EDIT YOUR ADVERTISEMENT\n\n"
+            "Send the complete updated advertisement text.",
+            InlineKeyboardMarkup([
+                [InlineKeyboardButton("🏠 Main Menu", callback_data="home")]
+            ])
+        )
+        return
+
+    # CANCEL DRAFT
+    if data.startswith("draftcancel_"):
+        oid = data.split("_", 1)[1]
+        order = get_order(oid)
+
+        if not order or order["user"] != uid or order["status"] != "draft_ad":
+            await query.answer("Draft not available.", show_alert=True)
+            return
+
+        update_order(oid, "status", "awaiting_ad")
+        update_order(oid, "ad", "")
+        update_order(oid, "image_url", "")
+
+        context.user_data.pop("flow", None)
+
+        await query.edit_message_text(
+            "❌ Draft cancelled.\n\nYou can start again from the main menu."
+        )
+        return
+
+    # OWNER APPROVES AD
     if data.startswith("adapprove_") or data.startswith("adreject_"):
         if uid != ADMIN_ID:
-            await query.answer("Admin only!", show_alert=True)
+            await query.answer("Owner/Admin only!", show_alert=True)
             return
 
         action, oid = data.split("_", 1)
@@ -627,45 +1000,14 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         if action == "adapprove":
             try:
-                sent = await context.bot.send_message(
-                    chat_id=order["channel"],
-                    text="📢 ADVERTISEMENT\n\n" + order["ad"]
-                )
-
-                await context.bot.pin_chat_message(
-                    chat_id=order["channel"],
-                    message_id=sent.message_id
-                )
-
-                update_order(oid, "status", "published")
-                update_order(oid, "post_id", sent.message_id)
-
-                days = PACKAGES[order["package"]]["days"]
-
-                if days > 0 and context.job_queue:
-                    context.job_queue.run_once(
-                        unpin_post,
-                        when=timedelta(days=days),
-                        data={
-                            "channel": order["channel"],
-                            "message_id": sent.message_id,
-                            "order_id": oid
-                        },
-                        name=f"unpin_{oid}"
-                    )
-
-                await context.bot.send_message(
-                    chat_id=order["user"],
-                    text=f"🎉 ORDER #{oid} PUBLISHED!\n\n"
-                         "Your advertisement has been posted and pinned."
-                )
+                await publish_order(context, order)
 
                 await query.edit_message_text(
                     f"✅ ORDER #{oid} PUBLISHED AND PINNED."
                 )
 
             except Exception:
-                logger.exception("Advertisement publishing failed")
+                logger.exception("Publishing failed")
                 await query.answer(
                     "Publishing failed. Check bot admin permissions.",
                     show_alert=True
@@ -676,8 +1018,10 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             await context.bot.send_message(
                 chat_id=order["user"],
-                text=f"❌ Advertisement for Order #{oid} was rejected.\n"
-                     "Please contact support."
+                text=(
+                    f"❌ Advertisement for Order #{oid} was rejected.\n"
+                    "Please contact support."
+                )
             )
 
             await query.edit_message_text(
@@ -687,29 +1031,7 @@ async def buttons(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # ==========================================
-# AUTOMATIC UNPIN
-# ==========================================
-
-async def unpin_post(context: ContextTypes.DEFAULT_TYPE):
-    job = context.job
-    channel = job.data["channel"]
-    message_id = job.data["message_id"]
-    oid = job.data["order_id"]
-
-    try:
-        await context.bot.unpin_chat_message(
-            chat_id=channel,
-            message_id=message_id
-        )
-        update_order(oid, "status", "expired")
-        logger.info("Order %s automatically unpinned", oid)
-
-    except Exception:
-        logger.exception("Automatic unpin failed")
-
-
-# ==========================================
-# CUSTOMER TEXT INPUT
+# CUSTOMER MESSAGE INPUT
 # ==========================================
 
 async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -724,9 +1046,9 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if len(tx_hash) < 20:
             await user_screen(
                 context, uid,
-                "❌ Transaction Hash looks too short.\n\n"
+                "❌ Transaction Hash looks too short.\n"
                 "Please send the correct transaction hash.",
-                back_keyboard("home")
+                main_keyboard()
             )
             return
 
@@ -750,18 +1072,16 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             else "Solana SPL"
         )
 
-        keyboard = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton(
-                    "✅ Approve Payment",
-                    callback_data=f"payapprove_{oid}"
-                ),
-                InlineKeyboardButton(
-                    "❌ Reject Payment",
-                    callback_data=f"payreject_{oid}"
-                )
-            ]
-        ])
+        keyboard = InlineKeyboardMarkup([[
+            InlineKeyboardButton(
+                "✅ Approve Payment",
+                callback_data=f"payapprove_{oid}"
+            ),
+            InlineKeyboardButton(
+                "❌ Reject Payment",
+                callback_data=f"payreject_{oid}"
+            )
+        ]])
 
         await context.bot.send_message(
             chat_id=ADMIN_ID,
@@ -774,8 +1094,7 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 f"Amount: ${package['price']}\n"
                 f"Network: {network_name}\n\n"
                 f"Transaction Hash:\n{tx_hash}\n\n"
-                "⚠️ Verify the correct chain, USDT token, "
-                "amount and receiving wallet on the block explorer."
+                "Verify the correct chain, USDT token, amount and wallet."
             ),
             reply_markup=keyboard
         )
@@ -786,22 +1105,20 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             context, uid,
             f"✅ Transaction Hash received.\n\n"
             f"Order: #{oid}\n"
-            "Your payment is waiting for admin verification.\n\n"
-            "You will be asked to send your advertisement "
-            "after payment approval.",
+            "Waiting for admin payment verification.",
             main_keyboard()
         )
         return
 
-    # ADVERTISEMENT TEXT AFTER PAYMENT APPROVAL
-    if flow.get("step") == "ad":
-        ad = (msg.text or "").strip()
+    # CA ADDRESS INPUT
+    if flow.get("step") == "ca":
+        ca = (msg.text or "").strip()
 
-        if len(ad) < 5:
+        if len(ca) < 20 or len(ca) > 120 or " " in ca:
             await user_screen(
                 context, uid,
-                "Please send a longer advertisement text.",
-                back_keyboard("home")
+                "❌ Invalid CA format.\n\nSend the correct token contract address.",
+                main_keyboard()
             )
             return
 
@@ -817,44 +1134,88 @@ async def receive_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
             return
 
-        update_order(oid, "ad", ad)
-        update_order(oid, "status", "pending_ad")
-
-        keyboard = InlineKeyboardMarkup([
-            [
-                InlineKeyboardButton(
-                    "✅ Approve Advertisement",
-                    callback_data=f"adapprove_{oid}"
-                ),
-                InlineKeyboardButton(
-                    "❌ Reject Advertisement",
-                    callback_data=f"adreject_{oid}"
-                )
-            ]
-        ])
-
-        await context.bot.send_message(
-            chat_id=ADMIN_ID,
-            text=(
-                "📢 ADVERTISEMENT APPROVAL REQUIRED\n\n"
-                f"Order: #{oid}\n"
-                f"Customer ID: {uid}\n"
-                f"Channel: {order['channel']}\n"
-                f"Package: {order['package']}\n\n"
-                f"Advertisement:\n{ad}\n\n"
-                "Review the advertisement before approving."
-            ),
-            reply_markup=keyboard
+        await user_screen(
+            context, uid,
+            "🔎 Searching DexScreener...\n\nPlease wait while the bot checks the contract address.",
+            None
         )
+
+        try:
+            info = await fetch_token_details(ca)
+        except Exception:
+            logger.exception("DexScreener lookup failed")
+            info = None
+
+        if not info:
+            await user_screen(
+                context, uid,
+                "❌ Token not found with an exact CA match.\n\n"
+                "Check the contract address and try again.",
+                main_keyboard()
+            )
+            return
+
+        ad = make_token_post(info)
+
+        update_order(oid, "ad", ad)
+        update_order(oid, "image_url", info.get("image") or "")
+        update_order(oid, "status", "draft_ad")
 
         context.user_data.pop("flow", None)
 
         await user_screen(
             context, uid,
-            f"✅ Advertisement received for Order #{oid}.\n\n"
-            "It has been sent to admin for review.\n"
-            "Your post will be published after approval.",
-            main_keyboard()
+            "✅ TOKEN POST CREATED!\n\n"
+            "📋 PREVIEW:\n\n" + ad +
+            "\n\nCheck the details carefully. Submit it for owner approval when ready.",
+            draft_keyboard(oid)
+        )
+        return
+
+    # MANUAL ADVERTISEMENT
+    if flow.get("step") in ("manual_ad", "edit_ad"):
+        ad = (msg.text or "").strip()
+
+        if len(ad) < 5:
+            await user_screen(
+                context, uid,
+                "Please send a longer advertisement text.",
+                main_keyboard()
+            )
+            return
+
+        if len(ad) > 3900:
+            await user_screen(
+                context, uid,
+                "❌ Your advertisement is too long. Please keep it under 3900 characters.",
+                main_keyboard()
+            )
+            return
+
+        oid = flow.get("order_id")
+        order = get_order(oid)
+
+        if not order or order["user"] != uid:
+            context.user_data.pop("flow", None)
+            await user_screen(
+                context, uid,
+                "Order not found.",
+                main_keyboard()
+            )
+            return
+
+        update_order(oid, "ad", ad)
+        update_order(oid, "image_url", "")
+        update_order(oid, "status", "draft_ad")
+
+        context.user_data.pop("flow", None)
+
+        await user_screen(
+            context, uid,
+            f"📋 ADVERTISEMENT PREVIEW - ORDER #{oid}\n\n"
+            + ad +
+            "\n\nSubmit this post for owner approval?",
+            draft_keyboard(oid)
         )
         return
 
@@ -878,7 +1239,11 @@ def main():
 
     init_db()
 
-    app = Application.builder().token(BOT_TOKEN).build()
+    app = (
+        Application.builder()
+        .token(BOT_TOKEN)
+        .build()
+    )
 
     app.add_handler(CommandHandler("start", start))
     app.add_handler(CommandHandler("prices", prices))
